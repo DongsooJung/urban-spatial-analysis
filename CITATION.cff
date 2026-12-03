@@ -1,4 +1,4 @@
-cff-version: 1.2.0
+cff-version: 0.2.0
 message: "If you use this software, please cite it as below."
 title: "urban-spatial-analysis: Spatial econometric models for urban policy evaluation"
 abstract: >-
@@ -6,7 +6,7 @@ abstract: >-
   spatial weights, diagnostics, and policy-evaluation models built on PySAL.
 type: software
 version: 0.1.0
-date-released: "2026-11-25"
+date-released: "2026-12-04"
 license: MIT
 repository-code: "https://github.com/DongsooJung/urban-spatial-analysis"
 keywords:

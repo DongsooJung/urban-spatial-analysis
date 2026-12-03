@@ -25,17 +25,38 @@ Urban Spatial Econometric Analysis
     >>> print(results.summary())
 """
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 __author__ = "Dongsoo Jung"
 __email__ = "jds068888@gmail.com"
 
-from uspatial.models import SpatialModel  # noqa: F401
-from uspatial.weights import build_weights  # noqa: F401
-from uspatial.diagnostics import morans_i, lm_diagnostics  # noqa: F401
+from uspatial.data import describe_dataset, load_example  # noqa: E402
+from uspatial.diagnostics import (  # noqa: E402
+    lm_diagnostics,
+    local_moran,
+    morans_i,
+    spatial_chow_test,
+    variance_inflation_factor,
+)
+from uspatial.models import (  # noqa: E402
+    SpatialModel,
+    SpatialResults,
+    compare_models,
+    impacts_decomposition,
+)
+from uspatial.weights import build_weights, weights_summary  # noqa: E402
 
 __all__ = [
     "SpatialModel",
+    "SpatialResults",
     "build_weights",
-    "morans_i",
+    "compare_models",
+    "describe_dataset",
+    "impacts_decomposition",
     "lm_diagnostics",
+    "load_example",
+    "local_moran",
+    "morans_i",
+    "spatial_chow_test",
+    "variance_inflation_factor",
+    "weights_summary",
 ]
