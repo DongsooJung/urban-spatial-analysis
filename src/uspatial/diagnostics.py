@@ -188,8 +188,8 @@ def lm_diagnostics(ols_result: Any, w: W, alpha: float = 0.05) -> LMTestResult:
     추천 규칙:
         1. LM-Lag, LM-Error 모두 유의하지 않음 → OLS
         2. 하나만 유의 → 해당 모형
-        3. 둘 다 유의 → Robust LM 중 유의한 쪽,
-           둘 다 유의하면 SDM (LeSage & Pace 2009), 둘 다 아니면 통계량이 큰 쪽
+        3. 둘 다 유의 → Robust LM 중 하나만 유의하면 그 모형,
+           둘 다 유의하거나 둘 다 아니면 Robust 통계량이 큰 쪽 (Anselin & Rey 2014)
 
     Returns:
         LMTestResult
@@ -213,11 +213,10 @@ def lm_diagnostics(ols_result: Any, w: W, alpha: float = 0.05) -> LMTestResult:
         rec = "SLM" if lag_sig else "SEM"
     else:
         rlag_sig, rerr_sig = rlag_p < alpha, rerr_p < alpha
-        if rlag_sig and rerr_sig:
-            rec = "SDM"
-        elif rlag_sig or rerr_sig:
+        if rlag_sig != rerr_sig:
             rec = "SLM" if rlag_sig else "SEM"
         else:
+            # 둘 다 유의하거나 둘 다 아니면 Robust 통계량이 큰 쪽 (Anselin & Rey 2014)
             rec = "SLM" if rlag >= rerr else "SEM"
 
     return LMTestResult(

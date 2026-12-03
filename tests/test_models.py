@@ -230,7 +230,8 @@ class TestDiagnostics:
         lm_raw = lm_diagnostics(fits["OLS"].raw_result, columbus[1])
         assert lm_raw.recommendation == "SLM"
 
-    @pytest.mark.parametrize("rho,lam,expected", [(0.0, 0.0, "OLS"), (0.0, 0.7, "SEM")])
+    @pytest.mark.parametrize("rho,lam,expected", [(0.0, 0.0, "OLS"), (0.0, 0.7, "SEM"),
+                                                  (0.6, 0.0, "SLM")])
     def test_lm_rule_on_simulated_data(self, rho, lam, expected):
         gdf, w = _lattice(n_side=15, seed=5, rho=rho, lam=lam)
         ols = SpatialModel(gdf, "y", ["x1", "x2"], w=w).fit()
