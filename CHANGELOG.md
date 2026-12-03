@@ -13,6 +13,7 @@
 - 시각화 7종 (단계구분도, Moran 산점도, LISA, 연결망, GWR 계수, 잔차 지도, 모형 비교).
 - `pyproject.toml` 패키징(`uspatial`), ruff, 커버리지 90% 게이트, wheel 빌드 검사 CI.
 - Anselin (1988) 공표값 대조 회귀 테스트, 실행 결과가 포함된 노트북.
+- `publish.yml`: GitHub 릴리스 발행 시 테스트 → 태그·버전 일치 검사 → PyPI Trusted Publishing 배포.
 
 ### Changed
 - `load_example`: libpysal 에 동봉된 데이터(columbus·baltim)는 네트워크 없이 읽음.
