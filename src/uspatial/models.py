@@ -306,8 +306,31 @@ class SpatialModel:
         if self.w is not None and self.w.n != len(self.df):
             raise ValueError(
                 f"w 의 관측 수({self.w.n})와 데이터 행 수({len(self.df)})가 다릅니다")
+        if self.w is not None:
+            _check_alignment(self.w, self.df)
         if self.df[[self.y_col, *self.X_cols]].isna().to_numpy().any():
             raise ValueError("y·X 에 결측치가 있습니다")
+
+
+def _check_alignment(w: W, df: pd.DataFrame) -> None:
+    """w 의 관측 순서(id_order)와 데이터 행 순서가 같은지 확인한다.
+
+    w 를 만든 뒤 데이터를 정렬하면 길이는 같아도 y·X 와 이웃 관계가 어긋나
+    추정이 조용히 틀어진다. id 가 데이터 인덱스와 같은 집합이면 순서까지 검사한다.
+    (id 가 인덱스와 다른 체계면 순서를 알 수 없으므로 검사하지 않는다.)
+    """
+    ids = list(w.id_order)
+    index = list(df.index)
+    if ids == index:
+        return
+    try:
+        same_set = set(ids) == set(index)
+    except TypeError:
+        return
+    if same_set:
+        raise ValueError(
+            "w 의 관측 순서(id_order)와 데이터 행 순서가 다릅니다. w 를 만든 뒤 데이터를 "
+            "정렬·재배열했다면 df.loc[w.id_order] 로 맞추거나 w 를 다시 만드세요.")
 
 
 def _coords(gdf: gpd.GeoDataFrame) -> np.ndarray:

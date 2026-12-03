@@ -129,6 +129,20 @@ class TestModels:
         assert r.rho == pytest.approx(0.5, abs=0.08)
         np.testing.assert_allclose(r.coefficients[["x1", "x2"]], [2, -1], atol=0.1)
 
+    def test_rejects_reordered_frame(self, columbus, fits):
+        gdf, w = columbus
+        shuffled = gdf.sort_values("CRIME")
+        with pytest.raises(ValueError, match="id_order"):
+            SpatialModel(shuffled, "CRIME", X, w=w, method="SLM")
+        # 다시 맞추면 원래 결과와 같다
+        realigned = shuffled.loc[w.id_order]
+        r = SpatialModel(realigned, "CRIME", X, w=w, method="SLM").fit()
+        assert r.rho == pytest.approx(fits["SLM"].rho)
+        # 정렬된 데이터로 w 를 다시 만들어도 같은 추정
+        w2 = build_weights(shuffled, method="queen")
+        r2 = SpatialModel(shuffled, "CRIME", X, w=w2, method="SLM").fit()
+        assert r2.rho == pytest.approx(fits["SLM"].rho, abs=1e-6)
+
     def test_validation(self, columbus):
         gdf, w = columbus
         with pytest.raises(ValueError):
