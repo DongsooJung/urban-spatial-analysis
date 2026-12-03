@@ -14,10 +14,11 @@ PySAL 내장 예제 데이터셋을 즉시 로드하여 튜토리얼에 활용.
 from __future__ import annotations
 
 import logging
+from pathlib import Path
 from typing import Literal
 
-import pandas as pd
 import geopandas as gpd
+import pandas as pd
 
 logger = logging.getLogger(__name__)
 
@@ -62,8 +63,15 @@ def load_example(
         )
 
     proper, shp = mapping[name]
-    example = _pysal_load(proper)
-    path = example.get_path(shp)
+    try:
+        # columbus·baltim 은 libpysal 에 동봉되어 있어 네트워크 없이 읽는다.
+        from libpysal.examples import get_path
+        path = get_path(shp)
+    except (KeyError, FileNotFoundError, AttributeError):
+        path = None
+    if path is None or not Path(path).exists():
+        example = _pysal_load(proper)        # 원격 예제 (최초 1회 다운로드)
+        path = example.get_path(shp)
     gdf = gpd.read_file(path)
 
     if return_gdf:

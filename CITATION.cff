@@ -5,8 +5,8 @@ abstract: >-
   Python and GIS code for spatial econometric analysis of urban policy:
   spatial weights, diagnostics, and policy-evaluation models built on PySAL.
 type: software
-version: 0.1.0
-date-released: "2026-11-25"
+version: 0.2.0
+date-released: "2026-12-04"
 license: MIT
 repository-code: "https://github.com/DongsooJung/urban-spatial-analysis"
 keywords:

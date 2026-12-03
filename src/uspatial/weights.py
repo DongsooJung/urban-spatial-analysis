@@ -16,9 +16,9 @@ from __future__ import annotations
 import logging
 from typing import Literal, Optional
 
-import numpy as np
 import geopandas as gpd
-from libpysal.weights import W, Queen, Rook, KNN, DistanceBand, Kernel
+import numpy as np
+from libpysal.weights import KNN, DistanceBand, Kernel, Queen, Rook, W
 
 logger = logging.getLogger(__name__)
 
