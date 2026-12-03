@@ -17,6 +17,7 @@
 ### Changed
 - `load_example`: libpysal 에 동봉된 데이터(columbus·baltim)는 네트워크 없이 읽음.
 - GWR 은 공간가중행렬 대신 geometry 가 있는 GeoDataFrame 을 요구.
+- CITATION.cff 의 패키지 버전을 0.2.0 으로 갱신.
 - 노트북 결론을 실제 결과로 정정 (LM 진단은 SEM 이 아니라 SLM 을 추천).
 
 ### Removed
