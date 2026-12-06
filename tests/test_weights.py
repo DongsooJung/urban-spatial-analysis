@@ -1,26 +1,19 @@
 """공간가중행렬 테스트 — build_weights / weights_summary / auto_distance_threshold.
 
-공간계량 스택(geopandas/libpysal)이 없으면 모듈 전체를 skip.
-Columbus 예제는 최초 1회 libpysal이 다운로드한다(네트워크 필요).
+Columbus 예제는 libpysal 에 동봉된 파일을 읽으므로 네트워크가 필요 없다.
 """
-import sys
-from pathlib import Path
 
-import pytest
+import geopandas as gpd
 import numpy as np
+import pytest
 
-gpd = pytest.importorskip("geopandas")
-pytest.importorskip("libpysal")
-
-sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
-
+from uspatial.data import describe_dataset, load_example
 from uspatial.weights import (
+    auto_distance_threshold,
     build_weights,
     weights_summary,
-    auto_distance_threshold,
     weights_to_matrix,
 )
-from uspatial.data import load_example, describe_dataset
 
 
 @pytest.fixture(scope="module")
@@ -133,6 +126,3 @@ class TestWeightsToMatrix:
         # Queen 인접은 대칭
         assert np.allclose(mat, mat.T)
 
-
-if __name__ == "__main__":
-    sys.exit(pytest.main([__file__, "-v"]))
