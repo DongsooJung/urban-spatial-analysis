@@ -188,6 +188,11 @@ class SpatialResults:
     local: pd.DataFrame | None = field(default=None, repr=False)  # GWR 국지계수
     raw_result: Any = field(default=None, repr=False)   # 원본 spreg/mgwr 객체
 
+    @property
+    def local_params(self) -> pd.DataFrame | None:
+        """GWR 국지계수 행렬 (``local`` 의 별칭 — 기존 분석 스크립트·시각화 호환)."""
+        return self.local
+
     # ------------------------------------------------------------------
     def summary(self) -> str:
         """가독성 있는 요약 문자열 (콘솔·로그용)."""
@@ -315,6 +320,10 @@ class SpatialModel:
             "SDM": self._fit_sdm,
             "GWR": self._fit_gwr,
         }
+        if self.method not in fitters:
+            raise ValueError(
+                f"unknown method {self.method!r}; expected one of {sorted(fitters)}"
+            )
         return fitters[self.method]()
 
     # ------------------------------------------------------------------
