@@ -5,21 +5,25 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "uspatial"
 dynamic = ["version"]
-description = "Unified spatial econometrics interface (OLS, SLM, SEM, SDM, GWR) with LM diagnostics, LISA and LeSage-Pace impacts on top of PySAL"
+description = "Spatial econometric models for urban policy evaluation: spatial weights, Moran/LISA/LM diagnostics, OLS/SLM/SEM/SDM/GWR, LeSage-Pace impacts, publication tables"
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.11"
-authors = [{ name = "Dongsoo Jung", email = "jds068888@gmail.com" }]
+authors = [
+    { name = "Dongsoo Jung", email = "jds068888@gmail.com" },
+]
 keywords = [
     "spatial-econometrics",
+    "gis",
+    "urban-analytics",
+    "pysal",
+    "morans-i",
     "spatial-lag",
     "spatial-error",
     "spatial-durbin",
     "gwr",
-    "morans-i",
     "lisa",
-    "pysal",
-    "urban-analytics",
+    "korea",
 ]
 classifiers = [
     "Development Status :: 4 - Beta",
@@ -31,28 +35,41 @@ classifiers = [
     "Programming Language :: Python :: 3.12",
     "Topic :: Scientific/Engineering :: GIS",
 ]
+
+# Core estimation stack. GWR lives in the optional `gwr` extra so a plain
+# `pip install uspatial` does not pull mgwr's heavier dependency tree.
 dependencies = [
     "numpy>=1.26.0",
     "pandas>=2.1.0",
     "scipy>=1.11.0",
     "geopandas>=0.14.0",
     "shapely>=2.0.0",
+    "pyproj>=3.6.0",
     "libpysal>=4.8.0",
-    "spreg>=1.5.0",
+    "spreg>=1.4.0",
     "esda>=2.5.0",
-    "mgwr>=2.1.2",
+    "statsmodels>=0.14.0",
     "mapclassify>=2.6.0",
     "matplotlib>=3.8.0",
 ]
 
 [project.optional-dependencies]
+gwr = ["mgwr>=2.1.2"]
+viz = ["seaborn>=0.13.0", "folium>=0.15.0", "splot>=1.1.5"]
 dev = [
     "pytest>=7.4.0",
+    "mgwr>=2.1.2",
     "pytest-cov>=4.1.0",
+    "black>=23.12.0",
+    # Pinned so a new ruff release cannot silently change CI lint rules.
     "ruff>=0.17.6,<0.18",
+    "mypy>=1.7.0",
     "build>=1.0.0",
     "twine>=5.0.0",
 ]
+
+[project.scripts]
+uspatial = "uspatial.cli:main"
 
 [project.urls]
 Homepage = "https://github.com/DongsooJung/urban-spatial-analysis"
@@ -69,12 +86,27 @@ where = ["src"]
 [tool.setuptools.dynamic]
 version = { attr = "uspatial.__version__" }
 
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "SIM"]
+ignore = [
+    "E741",  # 짧은 수학 표기(L, I 등)를 변수명으로 쓰는 관행
+]
+
+[tool.ruff.lint.per-file-ignores]
+# 테스트는 `pytest.importorskip` 뒤에 import를 두는 관행(E402)과 긴 표 문자열을 허용한다.
+"tests/*" = ["E501", "E402"]
+
 [tool.pytest.ini_options]
 pythonpath = ["src"]
 testpaths = ["tests"]
 addopts = "-ra"
 filterwarnings = [
-    "ignore::RuntimeWarning:spreg.*",
+    # PySAL emits harmless numeric warnings on small synthetic systems.
+    "ignore::RuntimeWarning",
     "ignore::FutureWarning",
 ]
 
@@ -85,11 +117,3 @@ branch = true
 [tool.coverage.report]
 show_missing = true
 skip_covered = true
-
-[tool.ruff]
-line-length = 100
-target-version = "py311"
-
-[tool.ruff.lint]
-select = ["E", "F", "W", "I", "B", "UP"]
-ignore = ["UP007", "UP045", "B905"]

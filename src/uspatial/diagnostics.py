@@ -1,20 +1,30 @@
 """
 공간 자기상관 진단 및 모형 선택 검정
 
-3단계 의사결정 지원:
-    1. 전역 자기상관 존재 여부 (Moran's I)
-    2. 국지적 패턴 식별 (LISA)
-    3. SLM vs SEM 중 어느 모형인가 (LM / Robust LM)
+Pipeline
+--------
+1. 전역 자기상관 존재 여부 — Moran's I, Geary's C
+2. 국지적 패턴 식별 — LISA (Local Moran) 및 HH/LL/HL/LH 군집 라벨
+3. OLS vs SLM vs SEM 선택 — Anselin & Florax (1995) LM / Robust LM 규칙
+4. 보조 진단 — VIF(다중공선성), Chow 검정(계수 구조 안정성)
 
-참고: Anselin, L. (1995). Local indicators of spatial association—LISA.
-      Geographical Analysis, 27(2), 93-115.
+References
+----------
+- Anselin, L. (1988). *Spatial Econometrics: Methods and Models*. Springer.
+- Anselin, L. (1995). Local indicators of spatial association—LISA.
+  *Geographical Analysis*, 27(2), 93-115.
+- Anselin, L. & Florax, R. (1995). Small sample properties of tests for spatial
+  dependence in regression models. In *New Directions in Spatial Econometrics*.
+- Anselin, L., Bera, A., Florax, R. & Yoon, M. (1996). Simple diagnostic tests
+  for spatial dependence. *Regional Science and Urban Economics*, 26(1), 77-104.
+- Geary, R. C. (1954). The contiguity ratio and statistical mapping.
+  *The Incorporated Statistician*, 5(3), 115-146.
 """
 from __future__ import annotations
 
-import contextlib
-import io
 import logging
 import warnings
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -25,42 +35,98 @@ from scipy import stats
 
 logger = logging.getLogger(__name__)
 
+#: LISA 사분면 → 군집 라벨 (Anselin 1995, LeSage & Pace 2009 표기)
+QUADRANT_LABELS: dict[int, str] = {1: "HH", 2: "LH", 3: "LL", 4: "HL"}
+QUADRANT_MEANING: dict[str, str] = {
+    "HH": "high-high (hot spot)",
+    "LL": "low-low (cold spot)",
+    "HL": "high-low (spatial outlier)",
+    "LH": "low-high (spatial outlier)",
+    "NS": "not significant",
+}
+
+Method = Literal["OLS", "SLM", "SEM", "SDM"]
+
+
+def _p_value_or_nan(value: Any) -> float:
+    """esda/spreg가 None을 돌려주는 경우(순열 0회 등)를 NaN으로 정규화한다."""
+    if value is None:
+        return float("nan")
+    return float(value)
+
+
+def _as_float_array(values: Sequence[float] | np.ndarray | pd.Series, name: str) -> np.ndarray:
+    """1차원 실수 배열로 변환하고 NaN/무한값을 거부한다."""
+    array = np.asarray(values, dtype=float)
+    if array.ndim != 1:
+        array = array.ravel()
+    if array.size == 0:
+        raise ValueError(f"{name} is empty")
+    if not np.all(np.isfinite(array)):
+        raise ValueError(f"{name} contains NaN or infinite values")
+    return array
+
+
+def _check_weight_alignment(w: W, n: int) -> None:
+    if w.n != n:
+        raise ValueError(f"weights have n={w.n} rows but the data has {n} observations")
+
 
 # ======================================================================
 # 전역 Moran's I
 # ======================================================================
 @dataclass
 class MoranResult:
-    """전역 Moran's I 결과."""
+    """전역 Moran's I 결과.
+
+    ``p_value``는 정규근사 p값, ``p_sim``은 순열검정 p값이다. 관측 수가 적거나
+    분포 가정이 의심스러우면 ``p_sim``을 보고한다.
+    """
 
     statistic: float
     expected: float
     variance: float
     z_score: float
     p_value: float
-    p_sim: float               # 순열검정 p-value
+    p_sim: float
     permutations: int
 
     def is_significant(self, alpha: float = 0.05) -> bool:
-        return self.p_sim < alpha
+        """순열검정 기준 유의 여부."""
+        return bool(np.isfinite(self.p_sim) and self.p_sim < alpha)
 
     def interpret(self, alpha: float = 0.05) -> str:
-        """결과 해석 문자열 (순열검정 p 기준)."""
-        direction = "양(+)의 공간 자기상관 (비슷한 값끼리 모임)" if self.statistic > self.expected \
-            else "음(−)의 공간 자기상관 (상반된 값이 이웃함)"
-        if self.is_significant(alpha):
-            verdict = f"유의함 (순열 p={self.p_sim:.4f} < {alpha})"
-        else:
-            verdict = f"유의하지 않음 (순열 p={self.p_sim:.4f}) → 공간적으로 무작위와 구분되지 않음"
-        return (f"Moran's I = {self.statistic:.4f} (기댓값 {self.expected:.4f}, "
-                f"z = {self.z_score:.3f}): {direction}, {verdict}")
+        """한 줄 해석. 방향(양/음)과 유의성을 함께 말한다."""
+        if not np.isfinite(self.p_sim):
+            direction = (
+                "positive" if self.statistic > self.expected else "negative"
+            )
+            return (
+                f"I={self.statistic:.3f}: {direction} spatial autocorrelation "
+                "(no permutation p-value)"
+            )
+        if not self.is_significant(alpha):
+            return (
+                f"I={self.statistic:.3f} (E[I]={self.expected:.3f}): "
+                f"no significant spatial autocorrelation at alpha={alpha}"
+            )
+        if self.statistic > self.expected:
+            return (
+                f"I={self.statistic:.3f} (p_sim={self.p_sim:.3f}): "
+                "significant POSITIVE spatial autocorrelation — similar values cluster"
+            )
+        return (
+            f"I={self.statistic:.3f} (p_sim={self.p_sim:.3f}): "
+            "significant NEGATIVE spatial autocorrelation — neighbours differ (checkerboard)"
+        )
 
 
 def morans_i(
-    values: np.ndarray,
+    values: np.ndarray | pd.Series,
     w: W,
     permutations: int = 999,
     transformation: str = "R",
+    seed: int | None = None,
 ) -> MoranResult:
     """
     전역 Moran's I 계산.
@@ -70,25 +136,86 @@ def morans_i(
     Args:
         values: 관심 변수 1D array
         w: 공간가중행렬
-        permutations: 순열검정 반복 수 (Monte Carlo)
+        permutations: 순열검정 반복 수 (0이면 정규근사만)
         transformation: 'R' (row-standardize), 'B' (binary), 'V' (var-stabilize)
+        seed: 순열검정 재현용 시드
 
     Returns:
         MoranResult
+
+    Raises:
+        ValueError: 값이 비었거나 NaN/무한값을 포함, 또는 W 크기가 맞지 않는 경우
     """
     from esda.moran import Moran
 
-    values = np.asarray(values, dtype=float).ravel()
-    if len(values) != w.n:
-        raise ValueError(f"values 길이({len(values)})와 w 관측 수({w.n})가 다릅니다.")
-    m = Moran(values, w, transformation=transformation.lower(), permutations=permutations)
+    y = _as_float_array(values, "values")
+    _check_weight_alignment(w, len(y))
+    if permutations < 0:
+        raise ValueError("permutations must be >= 0")
+    if seed is not None:
+        np.random.seed(seed)
+
+    result = Moran(y, w, permutations=permutations, transformation=transformation)
     return MoranResult(
-        statistic=float(m.I),
-        expected=float(m.EI),
-        variance=float(m.VI_norm),
-        z_score=float(m.z_norm),
-        p_value=float(m.p_norm),
-        p_sim=float(m.p_sim) if permutations else float("nan"),
+        statistic=float(result.I),
+        expected=float(result.EI),
+        variance=float(result.VI_norm),
+        z_score=float(result.z_norm),
+        p_value=float(result.p_norm),
+        p_sim=_p_value_or_nan(getattr(result, "p_sim", None)),
+        permutations=int(permutations),
+    )
+
+
+# ======================================================================
+# Geary's C
+# ======================================================================
+@dataclass
+class GearyResult:
+    """전역 Geary's C 결과. C < 1이면 양의 공간자기상관, C > 1이면 음."""
+
+    statistic: float
+    expected: float
+    z_score: float
+    p_value: float
+    p_sim: float
+    permutations: int
+
+    def is_significant(self, alpha: float = 0.05) -> bool:
+        return bool(np.isfinite(self.p_sim) and self.p_sim < alpha)
+
+    def interpret(self, alpha: float = 0.05) -> str:
+        if not self.is_significant(alpha):
+            return f"C={self.statistic:.3f}: no significant spatial autocorrelation"
+        if self.statistic < self.expected:
+            return f"C={self.statistic:.3f}: positive spatial autocorrelation (C < 1)"
+        return f"C={self.statistic:.3f}: negative spatial autocorrelation (C > 1)"
+
+
+def gearys_c(
+    values: np.ndarray | pd.Series,
+    w: W,
+    permutations: int = 999,
+    transformation: str = "R",
+    seed: int | None = None,
+) -> GearyResult:
+    """전역 Geary's C 계산 (Moran's I와 상보적 — 차이 제곱에 기반)."""
+    from esda.geary import Geary
+
+    y = _as_float_array(values, "values")
+    _check_weight_alignment(w, len(y))
+    if permutations < 0:
+        raise ValueError("permutations must be >= 0")
+    if seed is not None:
+        np.random.seed(seed)
+
+    result = Geary(y, w, permutations=permutations, transformation=transformation)
+    return GearyResult(
+        statistic=float(result.C),
+        expected=float(result.EC),
+        z_score=float(result.z_norm),
+        p_value=float(result.p_norm),
+        p_sim=_p_value_or_nan(getattr(result, "p_sim", None)),
         permutations=int(permutations),
     )
 
@@ -98,22 +225,38 @@ def morans_i(
 # ======================================================================
 @dataclass
 class LisaResult:
-    """LISA 분석 결과."""
+    """LISA 분석 결과.
 
-    local_i: np.ndarray           # 각 관측치의 Iᵢ
+    ``local_i``는 관측치별 Iᵢ, ``quadrants``는 1=HH, 2=LH, 3=LL, 4=HL이다.
+    ``cluster_labels``는 유의하지 않은 관측을 'NS'로 표시한 라벨 Series이고,
+    ``significant``는 ``p_sim < significance_level`` 마스크다.
+    """
+
+    local_i: np.ndarray
     z_scores: np.ndarray
     p_values: np.ndarray
-    quadrants: np.ndarray         # 1=HH, 2=LH, 3=LL, 4=HL
-    significant: np.ndarray       # Boolean mask
-    cluster_labels: pd.Series     # 'HH' | 'LL' | 'HL' | 'LH' | 'NS'
+    quadrants: np.ndarray
+    significant: np.ndarray
+    cluster_labels: pd.Series
+
+    def counts(self) -> dict[str, int]:
+        """유의한 군집별 관측 수 (NS 포함)."""
+        return self.cluster_labels.value_counts().to_dict()
+
+    def summary(self) -> str:
+        counts = self.counts()
+        total = int(self.significant.sum())
+        parts = ", ".join(f"{k}={v}" for k, v in sorted(counts.items()))
+        return f"LISA: {total} significant of {len(self.local_i)} units ({parts})"
 
 
 def local_moran(
-    values: np.ndarray,
+    values: np.ndarray | pd.Series,
     w: W,
     significance_level: float = 0.05,
     permutations: int = 999,
-    seed: int = 12345,
+    transformation: str = "R",
+    seed: int | None = None,
 ) -> LisaResult:
     """
     LISA (Local Moran's I) 계산.
@@ -124,30 +267,45 @@ def local_moran(
         LL (3): 본인·이웃 모두 low → 콜드스팟
         HL (4): 본인 high, 이웃 low → 양의 아웃라이어
 
-    p 값은 조건부 순열검정이며 다중비교 보정을 하지 않는다 (Anselin 1995).
-    seed 로 순열을 고정해 재현 가능하게 한다.
-
     Returns:
-        LisaResult
+        LisaResult — 관측 순서(입력 배열 순서) 기준.
+
+    Raises:
+        ValueError: 값이 비었거나 NaN/무한값을 포함, W 크기 불일치, 유의수준 범위 오류
     """
     from esda.moran import Moran_Local
 
-    values = np.asarray(values, dtype=float).ravel()
-    if len(values) != w.n:
-        raise ValueError(f"values 길이({len(values)})와 w 관측 수({w.n})가 다릅니다.")
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        lm = Moran_Local(values, w, permutations=permutations, seed=seed)
-    significant = lm.p_sim < significance_level
-    names = np.array(["", "HH", "LH", "LL", "HL"])
-    labels = np.where(significant, names[lm.q], "NS")
+    y = _as_float_array(values, "values")
+    _check_weight_alignment(w, len(y))
+    if not 0.0 < significance_level < 1.0:
+        raise ValueError("significance_level must be in (0, 1)")
+    if permutations < 0:
+        raise ValueError("permutations must be >= 0")
+    if seed is not None:
+        np.random.seed(seed)
+
+    result = Moran_Local(y, w, permutations=permutations, transformation=transformation)
+    quadrants = np.asarray(result.q, dtype=int)
+    # permutations=0이면 esda가 p_sim 속성 자체를 만들지 않는다 → 전부 비유의로 둔다.
+    raw_p = getattr(result, "p_sim", None)
+    p_values = (
+        np.full(len(y), np.nan, dtype=float) if raw_p is None else np.asarray(raw_p, dtype=float)
+    )
+    significant = p_values < significance_level
+    labels = pd.Series(
+        [
+            QUADRANT_LABELS[q] if sig else "NS"
+            for q, sig in zip(quadrants, significant, strict=True)
+        ],
+        name="cluster",
+    )
     return LisaResult(
-        local_i=np.asarray(lm.Is),
-        z_scores=np.asarray(lm.z_sim),
-        p_values=np.asarray(lm.p_sim),
-        quadrants=np.asarray(lm.q),
+        local_i=np.asarray(result.Is, dtype=float),
+        z_scores=np.asarray(result.z, dtype=float),
+        p_values=p_values,
+        quadrants=quadrants,
         significant=significant,
-        cluster_labels=pd.Series(labels, name="cluster"),
+        cluster_labels=labels,
     )
 
 
@@ -161,8 +319,12 @@ class LMTestResult:
 
     Decision rule (Anselin & Florax 1995):
         1. LM-Lag, LM-Error 모두 유의하지 않음 → OLS
-        2. 하나만 유의 → 해당 모형
+        2. 하나만 유의 → 해당 모형 (LM-Lag → SLM, LM-Error → SEM)
         3. 둘 다 유의 → Robust LM 중 더 유의한 쪽
+
+    ``sdm_supported``는 LM-WX(공간 시차 X) 검정이 유의한지를 별도로 알려 준다.
+    LM 검정만으로 SDM을 고르는 것은 표준 절차가 아니므로 ``recommendation``에는
+    반영하지 않고, SDM 검토 여부를 판단하는 보조 신호로만 제공한다.
     """
 
     lm_lag: float
@@ -173,146 +335,274 @@ class LMTestResult:
     robust_lm_lag_p: float
     robust_lm_error: float
     robust_lm_error_p: float
-    recommendation: Literal["OLS", "SLM", "SEM", "SDM"]
+    recommendation: Method
+    lm_wx: float | None = None
+    lm_wx_p: float | None = None
+    sdm_supported: bool = False
+    rule: str = ""
+
+    def to_frame(self) -> pd.DataFrame:
+        """검정 5종(stat, p) 표 — 출판용."""
+        rows = [
+            ("LM-Lag", self.lm_lag, self.lm_lag_p),
+            ("Robust LM-Lag", self.robust_lm_lag, self.robust_lm_lag_p),
+            ("LM-Error", self.lm_error, self.lm_error_p),
+            ("Robust LM-Error", self.robust_lm_error, self.robust_lm_error_p),
+        ]
+        if self.lm_wx is not None:
+            rows.append(("LM-WX (SLX)", self.lm_wx, self.lm_wx_p or float("nan")))
+        return pd.DataFrame(rows, columns=["test", "statistic", "p_value"]).set_index("test")
 
 
-def lm_diagnostics(ols_result: Any, w: W, alpha: float = 0.05) -> LMTestResult:
+def _stat_p(pair: Any) -> tuple[float, float]:
+    """spreg가 돌려주는 (statistic, p-value) 튜플을 안전하게 푼다."""
+    try:
+        statistic, p_value = pair[0], pair[1]
+    except (TypeError, IndexError, KeyError) as exc:  # pragma: no cover - 방어적
+        raise ValueError(f"cannot read (statistic, p-value) from {pair!r}") from exc
+    return float(statistic), float(p_value)
+
+
+def lm_diagnostics(
+    ols_result: Any,
+    w: W | None = None,
+    alpha: float = 0.05,
+    include_sdm: bool = False,
+) -> LMTestResult:
     """
-    OLS 잔차 기반 Lagrange Multiplier 진단과 모형 추천 (Anselin et al. 1996).
+    OLS  잔차 기반 Lagrange Multiplier 진단.
+
+    ``spreg.OLS(..., spat_diag=True)`` 결과에서 LM-Lag, LM-Error, Robust LM 값을
+    읽어 모형을 추천한다.
 
     Args:
-        ols_result: spreg.OLS 객체, 또는 method='OLS' 인 SpatialResults
-        w: 공간가중행렬
+        ols_result: ``spreg.OLS`` 결과 객체 (``spat_diag=True``로 추정해야 함)
+        w: 사용하지 않음. 호환성을 위해 남겨 둔 인자.
         alpha: 유의수준
+        include_sdm: True이면 LM-WX가 유의할 때 추천을 SDM으로 올린다.
 
-    추천 규칙:
-        1. LM-Lag, LM-Error 모두 유의하지 않음 → OLS
-        2. 하나만 유의 → 해당 모형
-        3. 둘 다 유의 → Robust LM 중 하나만 유의하면 그 모형,
-           둘 다 유의하거나 둘 다 아니면 Robust 통계량이 큰 쪽 (Anselin & Rey 2014)
-
-    Returns:
-        LMTestResult
+    Raises:
+        ValueError: ``spat_diag=True``로 추정하지 않아 LM 통계량이 없는 경우
     """
-    from spreg.diagnostics_sp import LMtests
+    missing = [
+        name
+        for name in ("lm_lag", "lm_error", "rlm_lag", "rlm_error")
+        if getattr(ols_result, name, None) is None
+    ]
+    if missing:
+        raise ValueError(
+            "OLS results lack LM statistics "
+            f"({', '.join(missing)}); estimate with spreg.OLS(..., spat_diag=True)"
+        )
 
-    raw = getattr(ols_result, "raw_result", ols_result)
-    if getattr(ols_result, "method", "OLS") != "OLS" or not hasattr(raw, "u"):
-        raise ValueError("lm_diagnostics 에는 OLS 결과가 필요합니다.")
-    with contextlib.redirect_stdout(io.StringIO()):
-        lm = LMtests(raw, w, tests=["lme", "lml", "rlme", "rlml"])
-    lag, lag_p = (float(v) for v in lm.lml)
-    err, err_p = (float(v) for v in lm.lme)
-    rlag, rlag_p = (float(v) for v in lm.rlml)
-    rerr, rerr_p = (float(v) for v in lm.rlme)
+    lm_lag, lm_lag_p = _stat_p(ols_result.lm_lag)
+    lm_error, lm_error_p = _stat_p(ols_result.lm_error)
+    rlm_lag, rlm_lag_p = _stat_p(ols_result.rlm_lag)
+    rlm_error, rlm_error_p = _stat_p(ols_result.rlm_error)
 
-    lag_sig, err_sig = lag_p < alpha, err_p < alpha
-    if not lag_sig and not err_sig:
-        rec = "OLS"
-    elif lag_sig != err_sig:
-        rec = "SLM" if lag_sig else "SEM"
-    else:
-        rlag_sig, rerr_sig = rlag_p < alpha, rerr_p < alpha
-        if rlag_sig != rerr_sig:
-            rec = "SLM" if rlag_sig else "SEM"
+    lm_wx = lm_wx_p = None
+    raw_wx = getattr(ols_result, "lm_wx", None)
+    if raw_wx is not None:
+        lm_wx, lm_wx_p = _stat_p(raw_wx)
+
+    lag_sig = lm_lag_p < alpha
+    error_sig = lm_error_p < alpha
+
+    if lag_sig and not error_sig:
+        recommendation: Method = "SLM"
+        rule = (
+            f"LM-Lag significant (p={lm_lag_p:.3f}) but LM-Error not "
+            f"(p={lm_error_p:.3f}) → SLM"
+        )
+    elif error_sig and not lag_sig:
+        recommendation = "SEM"
+        rule = (
+            f"LM-Error significant (p={lm_error_p:.3f}) but LM-Lag not "
+            f"(p={lm_lag_p:.3f}) → SEM"
+        )
+    elif lag_sig and error_sig:
+        if rlm_lag_p <= rlm_error_p:
+            recommendation = "SLM"
+            rule = (
+                "Both LM tests significant → compare robust tests: "
+                f"Robust LM-Lag p={rlm_lag_p:.3f} ≤ Robust LM-Error p={rlm_error_p:.3f} → SLM"
+            )
         else:
-            # 둘 다 유의하거나 둘 다 아니면 Robust 통계량이 큰 쪽 (Anselin & Rey 2014)
-            rec = "SLM" if rlag >= rerr else "SEM"
+            recommendation = "SEM"
+            rule = (
+                "Both LM tests significant → compare robust tests: "
+                f"Robust LM-Error p={rlm_error_p:.3f} < Robust LM-Lag p={rlm_lag_p:.3f} → SEM"
+            )
+    else:
+        recommendation = "OLS"
+        rule = (
+            f"Neither LM-Lag (p={lm_lag_p:.3f}) nor LM-Error (p={lm_error_p:.3f}) "
+            f"significant at alpha={alpha} → OLS"
+        )
+
+    sdm_supported = bool(lm_wx_p is not None and lm_wx_p < alpha)
+    if include_sdm and sdm_supported:
+        recommendation = "SDM"
+        rule += f"; LM-WX significant (p={lm_wx_p:.3f}) → SDM"
 
     return LMTestResult(
-        lm_lag=lag, lm_lag_p=lag_p, lm_error=err, lm_error_p=err_p,
-        robust_lm_lag=rlag, robust_lm_lag_p=rlag_p,
-        robust_lm_error=rerr, robust_lm_error_p=rerr_p,
-        recommendation=rec,
+        lm_lag=lm_lag,
+        lm_lag_p=lm_lag_p,
+        lm_error=lm_error,
+        lm_error_p=lm_error_p,
+        robust_lm_lag=rlm_lag,
+        robust_lm_lag_p=rlm_lag_p,
+        robust_lm_error=rlm_error,
+        robust_lm_error_p=rlm_error_p,
+        recommendation=recommendation,
+        lm_wx=lm_wx,
+        lm_wx_p=lm_wx_p,
+        sdm_supported=sdm_supported,
+        rule=rule,
     )
 
 
 # ======================================================================
 # 추가 진단
 # ======================================================================
-def variance_inflation_factor(X: pd.DataFrame) -> pd.Series:
-    """다중공선성 진단 (VIF). 5 이상이면 경고, 10 이상은 심각.
-
-    VIF_j = 1 / (1 − R²_j), R²_j 는 x_j 를 나머지 변수와 상수항에 회귀한 결정계수.
+def variance_inflation_factor(X: pd.DataFrame | np.ndarray) -> pd.Series:
     """
-    if X.shape[1] < 2:
-        return pd.Series(1.0, index=X.columns, name="VIF")
-    M = X.to_numpy(dtype=float)
-    out = {}
-    for j, name in enumerate(X.columns):
-        target = M[:, j]
-        others = np.column_stack([np.ones(len(M)), np.delete(M, j, axis=1)])
-        coef, *_ = np.linalg.lstsq(others, target, rcond=None)
-        resid = target - others @ coef
-        ss_tot = np.sum((target - target.mean()) ** 2)
-        r2 = 1.0 - resid @ resid / ss_tot if ss_tot > 0 else 1.0
-        out[name] = np.inf if r2 >= 1.0 else 1.0 / (1.0 - r2)
-    return pd.Series(out, name="VIF")
+    다중공선성 진단 (VIF). 5 이상이면 주의, 10 이상은 심각.
+
+    상수항이 없으면 내부에서 추가한 뒤 결과에서 제외한다. VIF는 상수항을 포함한
+    설계행렬에서 계산해야 정의된다.
+
+    Raises:
+        ValueError: 열이 2개 미만이거나 비수치/결측값을 포함한 경우
+    """
+    if isinstance(X, pd.DataFrame):
+        frame = X.select_dtypes(include=[np.number])
+        if frame.shape[1] != X.shape[1]:
+            bad = [c for c in X.columns if c not in frame.columns]
+            raise ValueError(f"non-numeric columns in X: {bad}")
+        if frame.isna().any().any():
+            raise ValueError("X contains missing values")
+        names = list(frame.columns)
+        array = frame.to_numpy(dtype=float)
+    else:
+        array = np.asarray(X, dtype=float)
+        if array.ndim != 2:
+            raise ValueError("X must be 2-dimensional")
+        if not np.all(np.isfinite(array)):
+            raise ValueError("X contains NaN or infinite values")
+        names = [f"x{i}" for i in range(array.shape[1])]
+
+    if array.shape[1] < 2:
+        raise ValueError("VIF needs at least two regressors")
+
+    from statsmodels.stats.outliers_influence import variance_inflation_factor as _vif
+    from statsmodels.tools import add_constant
+
+    design = add_constant(array, has_constant="add")
+    values = [
+        float(_vif(design, i)) if np.var(design[:, i]) > 0 else float("inf")
+        for i in range(1, design.shape[1])
+    ]
+    return pd.Series(values, index=names, name="VIF")
 
 
 def spatial_chow_test(
-    y: np.ndarray,
-    X: np.ndarray,
-    groups: np.ndarray,
-    w: W,
+    y: np.ndarray | pd.Series,
+    X: np.ndarray | pd.DataFrame,
+    groups: np.ndarray | pd.Series,
+    names: Sequence[str] | None = None,
 ) -> dict:
-    """구조 안정성 Chow 검정 (지역별 계수 차이) + 공간 자기상관 점검.
+    """
+    계수 구조 안정성 검정 (Chow test).
 
-    H0: 모든 그룹의 회귀계수가 같다.
-        F = [(SSR_pooled − Σ SSR_g) / (k(G−1))] / [Σ SSR_g / (n − kG)]
+    지역·시기 등으로 나눈 하위표본에서 계수가 같은지 F 검정한다.
 
-    고전적 F 검정은 오차가 독립이라고 가정한다. 그래서 w 로 그룹별 모형 잔차의
-    Moran's I 를 함께 계산해, 유의하면 결과를 그대로 믿지 말라는 신호를 준다
-    (그때는 spreg 의 regimes 모형을 쓰는 것이 맞다).
+        F = [(SSR_pooled - Σ SSR_g) / (K·(G-1))] / [Σ SSR_g / (N - G·K)]
 
-    Args:
-        y: (n,) 종속변수
-        X: (n, p) 설명변수 (상수항은 자동 추가)
-        groups: (n,) 그룹 라벨
+    ``X`` 에는 필요한 상수항 열을 **직접 포함**시킨다(모형에 상수항이 있는 경우
+    ``np.column_stack([np.ones(n), X])``). 상수항을 빼면 그룹별 절편 차이를 검정하지
+    못해 F 값이 달라진다.
+
+    공간 단위가 그룹 경계를 넘어 상호작용하는 경우(공간 시차)는 이 검정이
+    포착하지 못하므로, 그룹별 SLM/SEM 추정과 함께 해석해야 한다.
 
     Returns:
-        {'F_stat', 'p_value', 'df_num', 'df_den', 'n_groups',
-         'residual_moran_i', 'residual_moran_p'}
+        dict: f_stat, df1, df2, p_value, ssr_pooled, ssr_within, group_sizes
+
+    Raises:
+        ValueError: 그룹이 2개 미만이거나, 어떤 그룹의 관측 수가 계수 수 이하인 경우
     """
-    y = np.asarray(y, dtype=float).ravel()
-    X = np.asarray(X, dtype=float)
-    if X.ndim == 1:
-        X = X[:, None]
-    groups = np.asarray(groups)
-    n = len(y)
-    if not (len(X) == len(groups) == n):
-        raise ValueError("y, X, groups 의 길이가 다릅니다.")
-    Xc = np.column_stack([np.ones(n), X])
-    k = Xc.shape[1]
-    labels = np.unique(groups)
-    G = len(labels)
-    if G < 2:
-        raise ValueError("그룹이 2개 이상 필요합니다.")
+    y_arr = _as_float_array(y, "y")
+    if isinstance(X, pd.DataFrame):
+        names = list(X.columns) if names is None else list(names)
+        X_arr = X.to_numpy(dtype=float)
+    else:
+        X_arr = np.asarray(X, dtype=float)
+        if names is None:
+            names = [f"x{i}" for i in range(X_arr.shape[1])]
+    if X_arr.ndim != 2 or X_arr.shape[0] != y_arr.size:
+        raise ValueError("X must be 2-dimensional with the same rows as y")
+    if not np.all(np.isfinite(X_arr)):
+        raise ValueError("X contains NaN or infinite values")
 
-    def ssr(Xm, ym):
-        coef, *_ = np.linalg.lstsq(Xm, ym, rcond=None)
-        r = ym - Xm @ coef
-        return float(r @ r), r
+    group_arr = np.asarray(groups)
+    if group_arr.size != y_arr.size:
+        raise ValueError("groups must have the same length as y")
+    levels = pd.unique(group_arr)
+    if levels.size < 2:
+        raise ValueError("need at least two groups")
+    k = X_arr.shape[1]
 
-    ssr_pooled, _ = ssr(Xc, y)
-    ssr_groups = 0.0
-    resid = np.empty(n)
-    for g in labels:
-        m = groups == g
-        if m.sum() <= k:
-            raise ValueError(f"그룹 {g!r} 의 관측 수가 모수 수({k})보다 많아야 합니다.")
-        s_g, r_g = ssr(Xc[m], y[m])
-        ssr_groups += s_g
-        resid[m] = r_g
-    df_num, df_den = k * (G - 1), n - k * G
-    F = ((ssr_pooled - ssr_groups) / df_num) / (ssr_groups / df_den)
-    moran = morans_i(resid, w, permutations=0)
+    def _ssr(yy: np.ndarray, xx: np.ndarray) -> float:
+        beta, *_ = np.linalg.lstsq(xx, yy, rcond=None)
+        resid = yy - xx @ beta
+        return float(resid @ resid)
+
+    ssr_pooled = _ssr(y_arr, X_arr)
+    ssr_within = 0.0
+    group_sizes: dict[str, int] = {}
+    for level in levels:
+        mask = group_arr == level
+        n_g = int(mask.sum())
+        if n_g <= k:
+            raise ValueError(
+                f"group {level!r} has n={n_g} but the model has K={k} coefficients; "
+                "Chow test is undefined"
+            )
+        group_sizes[str(level)] = n_g
+        ssr_within += _ssr(y_arr[mask], X_arr[mask])
+
+    df1 = k * (levels.size - 1)
+    df2 = int(y_arr.size - levels.size * k)
+    if df2 <= 0:
+        raise ValueError("not enough residual degrees of freedom for the Chow test")
+
+    if ssr_within <= 0:
+        f_stat = float("inf")
+        p_value = 0.0
+    else:
+        f_stat = ((ssr_pooled - ssr_within) / df1) / (ssr_within / df2)
+        p_value = float(stats.f.sf(f_stat, df1, df2))
+
     return {
-        "F_stat": float(F),
-        "p_value": float(stats.f.sf(F, df_num, df_den)),
-        "df_num": int(df_num),
-        "df_den": int(df_den),
-        "n_groups": int(G),
-        "residual_moran_i": moran.statistic,
-        "residual_moran_p": moran.p_value,
+        "f_stat": float(f_stat),
+        "df1": int(df1),
+        "df2": int(df2),
+        "p_value": float(p_value),
+        "ssr_pooled": ssr_pooled,
+        "ssr_within": ssr_within,
+        "group_sizes": group_sizes,
+        "names": list(names),
     }
+
+
+def residual_moran(
+    residuals: np.ndarray | pd.Series,
+    w: W,
+    permutations: int = 999,
+    seed: int | None = None,
+) -> MoranResult:
+    """모형 잔차의 공간자기상관 검정 — 남은 공간 구조(모형 오설정) 점검."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        return morans_i(residuals, w, permutations=permutations, seed=seed)

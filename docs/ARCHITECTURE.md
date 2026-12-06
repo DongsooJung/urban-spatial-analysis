@@ -12,17 +12,20 @@ urban-spatial-analysis/
 │   ├── __init__.py        # 공개 API
 │   ├── data.py            # 예제 데이터 로더 (Columbus, Baltimore, NAT)
 │   ├── weights.py         # Queen/Rook/KNN/Distance/Kernel
-│   ├── models.py          # OLS/SLM/SEM/SDM/GWR 통합 I/F
-│   ├── diagnostics.py     # Moran's I, LISA, LM tests
+│   ├── models.py          # OLS/SLM/SEM/SDM/GWR 통합 I/F, 모형 비교, 효과 분해
+│   ├── diagnostics.py     # Moran's I, Geary's C, LISA, LM/Robust LM, VIF, Chow
+│   ├── reporting.py       # 출판용 표 (Markdown/LaTeX)
+│   ├── cli.py             # `python -m uspatial` (examples/diagnose/estimate/compare)
 │   └── visualization.py   # choropleth, LISA map, GWR coef map
 │
 ├── notebooks/
 │   └── 01_columbus_full_analysis.ipynb  # 8단계 전 과정 시연
 │
 ├── data/                  # 원본·가공 데이터
-├── tests/                 # pytest
+├── tests/                 # pytest (합성 격자 기반 회귀 테스트)
+├── legacy/                # 패키지 이전 초안 (동작하지 않음, 참고용)
 ├── docs/                  # 방법론 문서
-└── scripts/               # CLI 실행 스크립트
+└── pyproject.toml         # 패키징·ruff·pytest 설정
 ```
 
 ---
@@ -163,3 +166,22 @@ LM-Lag      LM-Error  둘 다 유의
 - [ ] Spatial Quantile Regression
 - [ ] Machine Learning 통합 (Spatial XGBoost, GeoAI)
 - [ ] Interactive dashboard (Streamlit + Folium)
+
+---
+
+## 🧪 테스트 전략
+
+실제 데이터는 버전·네트워크에 따라 값이 바뀌므로 회귀 기준으로 쓰지 않는다.
+`tests/_synthetic.py`가 해석이 검증 가능한 합성 격자를 만들고, 각 테스트는
+"정답을 아는 표본에서 추정기가 정답을 되찾는가"를 확인한다.
+
+| 대상 | 검증 방식 |
+|---|---|
+| Moran's I / Geary's C | 체커보드(음의 자기상관)·단조 기울기(양)의 부호와 유의성 |
+| LISA | 사분면 코드와 군집 라벨의 일관성, 기울기 자료의 HH/LL 출현 |
+| LM 규칙 | 고정된 가짜 통계량으로 결정 규칙 4분기 전수 검증 + 실제 SLM 표본 통합 검증 |
+| SLM/SEM/SDM | (I−ρW)⁻¹로 만든 표본에서 ρ·λ·β·θ 복원, AIC 개선 |
+| 효과 분해 | 행 표준화 W에서 총효과 = β/(1−ρ) 항등식, direct+indirect=total |
+| GWR | 국지계수 행렬 크기·공간 변동, coords 없는 입력 거부 |
+| 출판용 표 | Markdown/LaTeX 골격, 밑줄·%·& 이스케이프, n/a 처리 |
+| CLI | 종료 코드, 표 골격, k > n 및 결측값 오류 메시지 |

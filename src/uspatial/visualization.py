@@ -12,7 +12,6 @@
 from __future__ import annotations
 
 import logging
-from typing import Optional
 
 import geopandas as gpd
 import matplotlib.pyplot as plt
@@ -56,7 +55,7 @@ def plot_choropleth(
     k: int = 5,
     cmap: str = "YlOrRd",
     ax=None,
-    title: Optional[str] = None,
+    title: str | None = None,
 ) -> plt.Axes:
     """
     단계구분도.
@@ -82,7 +81,7 @@ def plot_moran_scatter(
     values: np.ndarray,
     w: W,
     ax=None,
-    title: Optional[str] = None,
+    title: str | None = None,
 ) -> plt.Axes:
     """
     Moran 산점도.
@@ -122,7 +121,7 @@ def plot_lisa_cluster(
     gdf: gpd.GeoDataFrame,
     lisa_result,
     ax=None,
-    title: Optional[str] = None,
+    title: str | None = None,
 ) -> plt.Axes:
     """
     LISA 클러스터 맵.
@@ -152,7 +151,7 @@ def plot_weights_connectivity(
     w: W,
     ax=None,
     edge_alpha: float = 0.3,
-    edge_color: Optional[str] = None,
+    edge_color: str | None = None,
 ) -> plt.Axes:
     """W 행렬의 연결 구조 시각화 (중심점 사이 이웃 엣지)."""
     import warnings
@@ -166,7 +165,7 @@ def plot_weights_connectivity(
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", category=UserWarning)
         cent = gdf.geometry.centroid
-    pos = {idx: (pt.x, pt.y) for idx, pt in zip(w.id_order, cent)}
+    pos = {idx: (pt.x, pt.y) for idx, pt in zip(w.id_order, cent, strict=False)}
     segments = [(pos[i], pos[j]) for i in w.id_order for j in w.neighbors[i] if i < j or
                 i not in w.neighbors.get(j, [])]
     ax.add_collection(LineCollection(segments, colors=edge_color or COLORS["navy"],
@@ -229,14 +228,16 @@ def plot_model_comparison(comparison_df: pd.DataFrame) -> plt.Figure:
     여러 모형의 R²/AIC/BIC 비교 막대그래프 (3-panel). AIC·BIC 는 낮을수록 좋다.
 
     Args:
-        comparison_df: compare_models()의 반환 DataFrame
+        comparison_df: compare_models()의 반환 DataFrame ('method' 는 열 또는 인덱스)
     """
+    if "method" not in comparison_df.columns and comparison_df.index.name == "method":
+        comparison_df = comparison_df.reset_index()
     needed = {"method", "r2", "aic", "bic"}
     if not needed <= set(comparison_df.columns):
         raise ValueError(f"comparison_df 에 {sorted(needed)} 열이 필요합니다.")
     fig, axes = plt.subplots(1, 3, figsize=(15, 4))
     palette = [COLORS["navy"], COLORS["gold"], COLORS["mint"], COLORS["blue"], COLORS["orange"]]
-    for ax, metric, best in zip(axes, ["r2", "aic", "bic"], [max, min, min]):
+    for ax, metric, best in zip(axes, ["r2", "aic", "bic"], [max, min, min], strict=False):
         vals = comparison_df[metric].astype(float)
         bars = ax.bar(comparison_df["method"], vals,
                       color=[palette[i % len(palette)] for i in range(len(vals))])

@@ -1,280 +1,420 @@
-"""공간계량 모형·진단 테스트.
+"""공간계량 모형 테스트 — 추정 복원력·결과 컨테이너·효과 분해·모형 선택.
 
-기준값:
-    - OLS: Anselin (1988) Spatial Econometrics, Columbus CRIME ~ INC + HOVAL 공표값
-    - SLM/SEM/SDM: PySAL spreg 1.9 (queen, 행표준화) 결과를 회귀 기준으로 고정
-    - 공간승수: 행표준화 W 에서 총효과 = β/(1−ρ), SDM 은 (β+θ)/(1−ρ) (해석식)
+핵심 검증은 "참값을 아는 합성 표본에서 추정기가 참값을 되찾는가"다.
+합성 표본은 ``tests/_synthetic.py``가 (I − ρW)⁻¹을 직접 만들어 생성하므로,
+추정 결과가 나빠지면 데이터가 아니라 추정 경로(적층·정렬·부호)의 문제다.
 """
+from __future__ import annotations
+
 import numpy as np
 import pandas as pd
 import pytest
 
-import uspatial
-from uspatial.data import load_example
-from uspatial.diagnostics import (
-    lm_diagnostics,
-    local_moran,
-    morans_i,
-    spatial_chow_test,
-    variance_inflation_factor,
+from uspatial.models import (
+    CONSTANT,
+    SpatialModel,
+    _aligned_weights,
+    compare_models,
+    impacts_decomposition,
+    select_model,
+    significance_stars,
 )
-from uspatial.models import SpatialModel, compare_models, impacts_decomposition
-from uspatial.weights import build_weights
-
-X = ["INC", "HOVAL"]
 
 
-@pytest.fixture(scope="module")
-def columbus():
-    gdf = load_example("columbus")
-    return gdf, build_weights(gdf, method="queen")
+def string_id_weights(w):
+    """id를 'u0'…'u99' 문자열로 바꾼 W.
+
+    libpysal 4.x의 ``remap_ids``는 ``id_order``만 바꾸고 이웃 사전 키는 그대로 두어
+    혼란을 만든다. 정렬 검증에는 키까지 일관된 W가 필요하므로 직접 만든다.
+    """
+    from libpysal.weights import W
+
+    ids = [f"u{i}" for i in range(w.n)]
+    neighbors = {f"u{i}": [f"u{j}" for j in w.neighbors[i]] for i in range(w.n)}
+    weights = {f"u{i}": list(w.weights[i]) for i in range(w.n)}
+    out = W(neighbors, weights, ids, silence_warnings=True)
+    out.transform = "R"
+    return out
 
 
-@pytest.fixture(scope="module")
-def fits(columbus):
-    gdf, w = columbus
-    return {m: SpatialModel(gdf, "CRIME", X, w=w, method=m).fit()
-            for m in ["OLS", "SLM", "SEM", "SDM", "GWR"]}
+def frame_of(sim) -> pd.DataFrame:
+    return pd.DataFrame(
+        {"y": sim["y"], "x1": sim["X"][:, 0], "x2": sim["X"][:, 1]}
+    )
 
 
-def _lattice(n_side=12, seed=0, rho=0.0, lam=0.0):
-    """격자 위 SLM/SEM 데이터 생성 (참값 β = [1, 2, −1])."""
-    import geopandas as gpd
-    from shapely.geometry import box
+# ----------------------------------------------------------------------
+# OLS
+# ----------------------------------------------------------------------
+class TestOLS:
+    def test_recovers_coefficients_on_iid_data(self, grid_rook):
+        """공간 시차가 없는 자료에서는 OLS가 참값을 되찾아야 한다.
 
-    rng = np.random.default_rng(seed)
-    cells = [box(i, j, i + 1, j + 1) for i in range(n_side) for j in range(n_side)]
-    gdf = gpd.GeoDataFrame({"x1": rng.normal(size=len(cells)),
-                            "x2": rng.normal(size=len(cells))}, geometry=cells)
-    w = build_weights(gdf, method="rook")
-    W = w.sparse.toarray()
-    n = len(cells)
-    A = np.linalg.inv(np.eye(n) - rho * W)
-    B = np.linalg.inv(np.eye(n) - lam * W)
-    xb = 1 + 2 * gdf["x1"].to_numpy() - gdf["x2"].to_numpy()
-    gdf["y"] = A @ (xb + B @ rng.normal(0, 0.5, n))
-    return gdf, w
+        (SLM 자료에 OLS를 적합하면 ρ를 무시하므로 계수가 편향된다 —
+        :meth:`test_ols_is_biased_on_lag_data`에서 그 편향을 확인한다.)
+        """
+        rng = np.random.default_rng(12)
+        n = grid_rook.n
+        x1, x2 = rng.normal(size=n), rng.normal(size=n)
+        y = 1.0 + 2.0 * x1 - 1.5 * x2 + rng.normal(scale=0.4, size=n)
+        result = SpatialModel(
+            pd.DataFrame({"y": y, "x1": x1, "x2": x2}), "y", ["x1", "x2"]
+        ).fit()
+        beta = result.coefficients
+        assert beta[CONSTANT] == pytest.approx(1.0, abs=0.25)
+        assert beta["x1"] == pytest.approx(2.0, abs=0.15)
+        assert beta["x2"] == pytest.approx(-1.5, abs=0.15)
+        assert result.method == "OLS"
+        assert result.n == 100 and result.k == 3
+        assert "OLS" in result.summary()
 
+    def test_ols_ignores_the_lag_and_is_biased(self, sim_slm):
+        result = SpatialModel(frame_of(sim_slm), "y", ["x1", "x2"], method="OLS").fit()
+        # ρ를 무시하면 β가 편향된다: 이것이 공간계량 모형이 필요한 이유다.
+        assert abs(result.coefficients["x2"] - (-1.5)) > 0.2
 
-def test_public_api():
-    assert uspatial.__version__ == "0.2.0"
-    for name in ["SpatialModel", "build_weights", "load_example", "morans_i", "local_moran",
-                 "lm_diagnostics", "compare_models", "impacts_decomposition"]:
-        assert hasattr(uspatial, name)
+    def test_result_container_fields(self, sim_slm):
+        result = SpatialModel(frame_of(sim_slm), "y", ["x1", "x2"]).fit()
+        assert list(result.coefficients.index) == [CONSTANT, "x1", "x2"]
+        assert result.std_errors.gt(0).all()
+        assert result.p_values.between(0, 1).all()
+        assert result.residuals.shape == (100,)
+        assert result.fitted_values is not None
+        assert 0 < result.r2 <= 1
+        assert result.aic is not None and result.bic is not None
+        assert result.rho is None and result.lambda_ is None
 
-
-class TestModels:
-    def test_ols_matches_anselin_1988(self, fits):
-        r = fits["OLS"]
-        np.testing.assert_allclose(r.coefficients.to_numpy(), [68.6190, -1.5973, -0.2739],
-                                   atol=1e-4)
-        assert r.r2 == pytest.approx(0.5524, abs=1e-4)
-        assert r.log_likelihood == pytest.approx(-187.377, abs=1e-3)
-        assert r.aic == pytest.approx(380.754, abs=1e-3)
-
-    def test_spatial_lag(self, fits):
-        r = fits["SLM"]
-        assert r.rho == pytest.approx(0.4233, abs=1e-4)
-        np.testing.assert_allclose(r.coefficients.to_numpy(), [45.6032, -1.0487, -0.2663],
-                                   atol=1e-3)
-        assert r.log_likelihood == pytest.approx(-182.674, abs=1e-3)
-        assert r.aic == pytest.approx(373.348, abs=1e-3)
-        assert "W_CRIME" not in r.coefficients.index
-
-    def test_spatial_error(self, fits):
-        r = fits["SEM"]
-        assert r.lambda_ == pytest.approx(0.5468, abs=1e-3)
-        np.testing.assert_allclose(r.coefficients.to_numpy(), [60.2795, -0.9573, -0.3046],
-                                   atol=1e-3)
-        assert r.log_likelihood == pytest.approx(-183.749, abs=1e-3)
-        assert r.rho is None
-
-    def test_spatial_durbin(self, fits):
-        r = fits["SDM"]
-        assert r.rho == pytest.approx(0.4035, abs=1e-3)
-        assert list(r.theta.index) == ["W_INC", "W_HOVAL"]
-        assert r.log_likelihood > fits["SLM"].log_likelihood     # SLM 을 포함하는 모형
-
-    def test_gwr(self, fits, columbus):
-        r = fits["GWR"]
-        assert r.local_params.shape == (49, 3)
-        assert r.r2 > fits["OLS"].r2                              # 국지 모형이 더 잘 맞음
-        assert r.raw_result.bandwidth > 0
-        assert r.p_values.isna().all()
-        assert "중앙값" in r.summary()
-
-    def test_spatial_models_beat_ols(self, fits):
-        aic = compare_models(list(fits.values())).set_index("method")["aic"]
-        assert aic["SLM"] < aic["OLS"] and aic["SEM"] < aic["OLS"]
-
-    def test_summary_and_frame(self, fits):
-        table = fits["SLM"].to_frame()
-        assert list(table.columns) == ["coef", "std_err", "z", "p"]
-        assert table.loc["INC", "z"] == pytest.approx(
-            table.loc["INC", "coef"] / table.loc["INC", "std_err"])
-        s = fits["SLM"].summary()
-        assert "rho" in s and "pseudo R²" in s and "INC" in s
-        assert "lambda" in fits["SEM"].summary()
-        assert "adj." in fits["OLS"].summary()
-
-    def test_compare_models_columns(self, fits):
-        df = compare_models([fits["OLS"], fits["SEM"]])
-        assert list(df.columns) == ["method", "n", "k", "log_L", "aic", "bic", "r2", "rho",
-                                    "lambda"]
-        assert df.loc[1, "lambda"] == pytest.approx(fits["SEM"].lambda_)
-
-    def test_recovers_simulated_lag(self):
-        gdf, w = _lattice(n_side=15, seed=3, rho=0.5)
-        r = SpatialModel(gdf, "y", ["x1", "x2"], w=w, method="SLM").fit()
-        assert r.rho == pytest.approx(0.5, abs=0.08)
-        np.testing.assert_allclose(r.coefficients[["x1", "x2"]], [2, -1], atol=0.1)
-
-    def test_rejects_reordered_frame(self, columbus, fits):
-        gdf, w = columbus
-        shuffled = gdf.sort_values("CRIME")
-        with pytest.raises(ValueError, match="id_order"):
-            SpatialModel(shuffled, "CRIME", X, w=w, method="SLM")
-        # 다시 맞추면 원래 결과와 같다
-        realigned = shuffled.loc[w.id_order]
-        r = SpatialModel(realigned, "CRIME", X, w=w, method="SLM").fit()
-        assert r.rho == pytest.approx(fits["SLM"].rho)
-        # 정렬된 데이터로 w 를 다시 만들어도 같은 추정
-        w2 = build_weights(shuffled, method="queen")
-        r2 = SpatialModel(shuffled, "CRIME", X, w=w2, method="SLM").fit()
-        assert r2.rho == pytest.approx(fits["SLM"].rho, abs=1e-6)
-
-    def test_validation(self, columbus):
-        gdf, w = columbus
-        with pytest.raises(ValueError):
-            SpatialModel(gdf, "NOPE", X)
-        with pytest.raises(ValueError):
-            SpatialModel(gdf, "CRIME", ["NOPE"])
-        with pytest.raises(ValueError):
-            SpatialModel(gdf, "CRIME", X, method="SEM")             # w 필요
-        with pytest.raises(ValueError):
-            SpatialModel(pd.DataFrame(gdf.drop(columns="geometry")), "CRIME", X, method="GWR")
-        with pytest.raises(ValueError):
-            SpatialModel(gdf.head(10), "CRIME", X, w=w, method="SLM")  # w 크기 불일치
-        bad = gdf.copy()
-        bad.loc[0, "INC"] = np.nan
-        with pytest.raises(ValueError, match="결측"):
-            SpatialModel(bad, "CRIME", X)
-        m = SpatialModel(gdf, "CRIME", X)
-        m.method = "XYZ"
-        with pytest.raises(ValueError):
-            m.fit()
+    def test_to_frame_has_stars_column(self, sim_slm):
+        result = SpatialModel(frame_of(sim_slm), "y", ["x1", "x2"]).fit()
+        frame = result.to_frame()
+        assert list(frame.columns) == ["coefficient", "std_err", "z_stat", "p_value", "stars"]
+        assert frame.loc["x1", "stars"] == "***"
+        assert frame.attrs["method"] == "OLS"
 
 
+# ----------------------------------------------------------------------
+# SLM / SEM / SDM 복원력
+# ----------------------------------------------------------------------
+class TestSpatialLag:
+    def test_recovers_rho_and_beta(self, sim_slm):
+        result = SpatialModel(
+            frame_of(sim_slm), "y", ["x1", "x2"], w=sim_slm["weights"], method="SLM"
+        ).fit()
+        assert result.rho == pytest.approx(0.6, abs=0.12)
+        assert result.rho_std_err is not None and result.rho_std_err > 0
+        assert result.coefficients["x1"] == pytest.approx(2.0, abs=0.12)
+        assert result.coefficients["x2"] == pytest.approx(-1.5, abs=0.12)
+        assert result.lambda_ is None
+        assert "rho" in result.summary()
+
+    def test_lag_model_beats_ols_on_lag_data(self, sim_slm):
+        frame = frame_of(sim_slm)
+        ols = SpatialModel(frame, "y", ["x1", "x2"], method="OLS").fit()
+        slm = SpatialModel(frame, "y", ["x1", "x2"], w=sim_slm["weights"], method="SLM").fit()
+        assert slm.aic < ols.aic
+
+    def test_spatial_error_ignores_lag_data(self, sim_slm):
+        result = SpatialModel(
+            frame_of(sim_slm), "y", ["x1", "x2"], w=sim_slm["weights"], method="SEM"
+        ).fit()
+        assert result.lambda_ is not None
+        assert result.rho is None
+
+
+class TestSpatialError:
+    def test_recovers_lambda_and_beta(self, sim_sem):
+        result = SpatialModel(
+            frame_of(sim_sem), "y", ["x1", "x2"], w=sim_sem["weights"], method="SEM"
+        ).fit()
+        assert result.lambda_ == pytest.approx(0.5, abs=0.2)
+        assert result.coefficients["x1"] == pytest.approx(2.0, abs=0.1)
+        assert result.coefficients["x2"] == pytest.approx(-1.5, abs=0.1)
+        assert result.rho is None
+        assert "lambda" in result.summary()
+
+    def test_error_model_beats_ols_on_error_data(self, sim_sem):
+        frame = frame_of(sim_sem)
+        ols = SpatialModel(frame, "y", ["x1", "x2"], method="OLS").fit()
+        sem = SpatialModel(frame, "y", ["x1", "x2"], w=sim_sem["weights"], method="SEM").fit()
+        assert sem.aic < ols.aic
+
+
+class TestSpatialDurbin:
+    def test_carries_lagged_x_coefficients(self, sim_sdm):
+        result = SpatialModel(
+            frame_of(sim_sdm), "y", ["x1", "x2"], w=sim_sdm["weights"], method="SDM"
+        ).fit()
+        assert list(result.coefficients.index) == [CONSTANT, "x1", "x2", "W_x1", "W_x2"]
+        assert result.rho == pytest.approx(0.5, abs=0.15)
+        assert result.theta is not None
+        assert result.coefficients["x1"] == pytest.approx(2.0, abs=0.12)
+        assert result.theta["W_x1"] == pytest.approx(0.8, abs=0.3)
+
+
+# ----------------------------------------------------------------------
+# 모형 비교
+# ----------------------------------------------------------------------
+class TestCompareModels:
+    def test_table_structure_and_delta_aic(self, sim_slm):
+        frame = frame_of(sim_slm)
+        results = [
+            SpatialModel(frame, "y", ["x1", "x2"], method="OLS").fit(),
+            SpatialModel(frame, "y", ["x1", "x2"], w=sim_slm["weights"], method="SLM").fit(),
+            SpatialModel(frame, "y", ["x1", "x2"], w=sim_slm["weights"], method="SEM").fit(),
+        ]
+        table = compare_models(results)
+        assert list(table.index) == ["OLS", "SLM", "SEM"]
+        assert {"aic", "bic", "r2", "pseudo_r2", "rho", "lambda", "delta_aic"} <= set(table.columns)
+        assert table["delta_aic"].min() == pytest.approx(0.0)
+        assert table.loc["SLM", "delta_aic"] == pytest.approx(0.0, abs=1e-9)
+
+    def test_empty_raises(self):
+        with pytest.raises(ValueError, match="no results"):
+            compare_models([])
+
+
+# ----------------------------------------------------------------------
+# 직접·간접·총 효과 (LeSage & Pace)
+# ----------------------------------------------------------------------
 class TestImpacts:
-    def test_slm_total_is_multiplier(self, fits):
-        r = fits["SLM"]
-        table = impacts_decomposition(r).set_index("variable")
-        for v in X:
-            assert table.loc[v, "total"] == pytest.approx(r.coefficients[v] / (1 - r.rho))
-            assert table.loc[v, "direct"] + table.loc[v, "indirect"] == pytest.approx(
-                table.loc[v, "total"])
-            assert abs(table.loc[v, "direct"]) > abs(r.coefficients[v])   # 되먹임 효과
+    def test_total_effect_equals_beta_over_one_minus_rho(self, sim_slm):
+        """행 표준화 W에서는 행합이 정확히 1/(1-ρ)이라 총효과가 해석적으로 정해진다."""
+        result = SpatialModel(
+            frame_of(sim_slm), "y", ["x1", "x2"], w=sim_slm["weights"], method="SLM"
+        ).fit()
+        table = impacts_decomposition(result)
+        factor = 1 / (1 - result.rho)
+        assert table.loc["x1", "total"] == pytest.approx(
+            result.coefficients["x1"] * factor, rel=1e-9
+        )
+        assert table.loc["x1", "total"] == pytest.approx(
+            table.loc["x1", "direct"] + table.loc["x1", "indirect"]
+        )
 
-    def test_sdm_total(self, fits):
-        r = fits["SDM"]
-        table = impacts_decomposition(r).set_index("variable")
-        for v in X:
-            expected = (r.coefficients[v] + r.coefficients[f"W_{v}"]) / (1 - r.rho)
-            assert table.loc[v, "total"] == pytest.approx(expected)
+    def test_direct_effect_exceeds_beta_when_rho_positive(self, sim_slm):
+        result = SpatialModel(
+            frame_of(sim_slm), "y", ["x1", "x2"], w=sim_slm["weights"], method="SLM"
+        ).fit()
+        table = impacts_decomposition(result)
+        assert table.loc["x1", "direct"] > result.coefficients["x1"]
+        assert table.loc["x1", "indirect"] > 0
 
-    def test_simulated_standard_errors(self, fits):
-        table = impacts_decomposition(fits["SLM"], n_simulations=300, seed=1)
+    def test_zero_rho_collapses_to_ols_coefficients(self, grid_rook):
+        rng = np.random.default_rng(77)
+        n = grid_rook.n
+        x = rng.normal(size=(n, 2))
+        y = 1 + 2 * x[:, 0] - 1.5 * x[:, 1] + rng.normal(scale=0.4, size=n)
+        frame = pd.DataFrame({"y": y, "x1": x[:, 0], "x2": x[:, 1]})
+        result = SpatialModel(frame, "y", ["x1", "x2"], w=grid_rook, method="SLM").fit()
+        table = impacts_decomposition(result)
+        assert abs(result.rho) < 0.1
+        assert table.loc["x1", "direct"] == pytest.approx(result.coefficients["x1"], abs=0.02)
+        assert table.loc["x1", "indirect"] == pytest.approx(0.0, abs=0.02)
+
+    def test_sdm_includes_theta_channel(self, sim_sdm):
+        result = SpatialModel(
+            frame_of(sim_sdm), "y", ["x1", "x2"], w=sim_sdm["weights"], method="SDM"
+        ).fit()
+        table = impacts_decomposition(result)
+        # θ_x1=0.8이므로 총효과는 β만 있을 때보다 커야 한다.
+        assert table.loc["x1", "total"] > table.loc["x1", "direct"]
+        assert table.loc["x1", "indirect"] > 0
+
+    def test_constant_can_be_included(self, sim_slm):
+        result = SpatialModel(
+            frame_of(sim_slm), "y", ["x1", "x2"], w=sim_slm["weights"], method="SLM"
+        ).fit()
+        assert CONSTANT not in impacts_decomposition(result).index
+        assert CONSTANT in impacts_decomposition(result, include_constant=True).index
+
+    def test_simulation_standard_errors(self, sim_slm):
+        result = SpatialModel(
+            frame_of(sim_slm), "y", ["x1", "x2"], w=sim_slm["weights"], method="SLM"
+        ).fit()
+        table = impacts_decomposition(result, draws=50, seed=1)
         assert {"direct_se", "indirect_se", "total_se"} <= set(table.columns)
-        assert (table[["direct_se", "indirect_se", "total_se"]] > 0).all().all()
+        assert (table["direct_se"] > 0).all()
+        first = impacts_decomposition(result, draws=50, seed=1)
+        pd.testing.assert_frame_equal(table, first)
 
-    def test_requires_lag_model(self, fits):
-        with pytest.raises(ValueError):
-            impacts_decomposition(fits["SEM"])
+    def test_requires_lag_model(self, sim_slm):
+        ols = SpatialModel(frame_of(sim_slm), "y", ["x1", "x2"], method="OLS").fit()
+        with pytest.raises(ValueError, match="only defined for models with a spatial lag"):
+            impacts_decomposition(ols)
+
+    def test_requires_weights(self, sim_slm):
+        result = SpatialModel(
+            frame_of(sim_slm), "y", ["x1", "x2"], w=sim_slm["weights"], method="SLM"
+        ).fit()
+        result.weights = None
+        with pytest.raises(ValueError, match="weights matrix is required"):
+            impacts_decomposition(result)
 
 
-class TestDiagnostics:
-    def test_moran_crime(self, columbus):
-        gdf, w = columbus
-        m = morans_i(gdf["CRIME"].to_numpy(), w)
-        assert m.statistic == pytest.approx(0.5002, abs=1e-4)
-        assert m.expected == pytest.approx(-1 / 48)
-        assert m.is_significant()
-        assert "양(+)" in m.interpret() and "유의함" in m.interpret()
+# ----------------------------------------------------------------------
+# 모형 선택
+# ----------------------------------------------------------------------
+class TestSelectModel:
+    def test_recommends_slm_on_lag_data_and_fits_it(self, sim_slm):
+        frame = frame_of(sim_slm)
+        selection = select_model(frame, "y", ["x1", "x2"], sim_slm["weights"])
+        assert selection.recommendation == "SLM"
+        assert "Recommended model: SLM" in selection.summary()
+        fitted = selection.fit(frame, "y", ["x1", "x2"], sim_slm["weights"])
+        assert fitted.method == "SLM"
 
-    def test_moran_random_not_significant(self, columbus):
-        gdf, w = columbus
-        noise = np.random.default_rng(0).normal(size=len(gdf))
-        m = morans_i(noise, w)
-        assert not m.is_significant()
-        assert "유의하지 않음" in m.interpret()
-        with pytest.raises(ValueError):
-            morans_i(noise[:10], w)
+    def test_ols_recommendation_returns_ols(self, grid_rook):
+        rng = np.random.default_rng(31)
+        n = grid_rook.n
+        x = rng.normal(size=(n, 2))
+        y = 1 + x[:, 0] + rng.normal(scale=0.5, size=n)
+        frame = pd.DataFrame({"y": y, "x1": x[:, 0], "x2": x[:, 1]})
+        selection = select_model(frame, "y", ["x1", "x2"], grid_rook)
+        assert selection.recommendation == "OLS"
+        assert selection.fit(frame, "y", ["x1", "x2"], grid_rook).method == "OLS"
 
-    def test_local_moran(self, columbus):
-        gdf, w = columbus
-        lisa = local_moran(gdf["CRIME"].to_numpy(), w)
-        labels = lisa.cluster_labels
-        assert set(labels) <= {"HH", "LL", "HL", "LH", "NS"}
-        assert (labels[~lisa.significant] == "NS").all()
-        assert (labels == "HH").sum() > 0 and (labels == "LL").sum() > 0
-        again = local_moran(gdf["CRIME"].to_numpy(), w)
-        assert (again.cluster_labels == labels).all()             # seed 재현성
-        with pytest.raises(ValueError):
-            local_moran(np.ones(3), w)
 
-    def test_lm_recommends_slm_for_columbus(self, fits, columbus):
-        lm = lm_diagnostics(fits["OLS"], columbus[1])
-        assert lm.lm_lag == pytest.approx(8.898, abs=1e-3)
-        assert lm.lm_error == pytest.approx(5.206, abs=1e-3)
-        assert lm.recommendation == "SLM"
-        lm_raw = lm_diagnostics(fits["OLS"].raw_result, columbus[1])
-        assert lm_raw.recommendation == "SLM"
+# ----------------------------------------------------------------------
+# 입력 검증 · W 정렬
+# ----------------------------------------------------------------------
+class TestValidation:
+    def test_unknown_method(self, sim_slm):
+        with pytest.raises(ValueError, match="unknown method"):
+            SpatialModel(frame_of(sim_slm), "y", ["x1"], method="2SLS")
 
-    @pytest.mark.parametrize("rho,lam,expected", [(0.0, 0.0, "OLS"), (0.0, 0.7, "SEM"),
-                                                  (0.6, 0.0, "SLM")])
-    def test_lm_rule_on_simulated_data(self, rho, lam, expected):
-        gdf, w = _lattice(n_side=15, seed=5, rho=rho, lam=lam)
-        ols = SpatialModel(gdf, "y", ["x1", "x2"], w=w).fit()
-        assert lm_diagnostics(ols, w).recommendation == expected
+    def test_missing_columns(self, sim_slm):
+        with pytest.raises(ValueError, match="not found"):
+            SpatialModel(frame_of(sim_slm), "y", ["nope"])
 
-    def test_lm_requires_ols(self, fits, columbus):
-        with pytest.raises(ValueError):
-            lm_diagnostics(fits["SLM"], columbus[1])
+    def test_y_in_x(self, sim_slm):
+        with pytest.raises(ValueError, match="dependent variable"):
+            SpatialModel(frame_of(sim_slm), "y", ["y", "x1"])
 
-    def test_vif(self):
-        rng = np.random.default_rng(0)
-        a = rng.normal(size=500)
-        df = pd.DataFrame({"a": a, "b": a + rng.normal(0, 0.3, 500), "c": rng.normal(size=500)})
-        vif = variance_inflation_factor(df)
-        r = np.corrcoef(df["a"], df["b"])[0, 1]
-        assert vif["c"] == pytest.approx(1.0, abs=0.05)
-        assert vif["a"] == pytest.approx(1 / (1 - r ** 2), rel=0.05)
-        assert variance_inflation_factor(df[["c"]])["c"] == 1.0
-        dup = df.assign(d=df["a"])
-        assert np.isinf(variance_inflation_factor(dup)["d"])
+    def test_nan_rejected(self, sim_slm):
+        frame = frame_of(sim_slm).copy()
+        frame.loc[0, "x1"] = np.nan
+        with pytest.raises(ValueError, match="NaN"):
+            SpatialModel(frame, "y", ["x1", "x2"])
 
-    def test_chow_matches_interaction_model(self, columbus):
-        gdf, w = columbus
-        y = gdf["CRIME"].to_numpy()
-        Xm = gdf[X].to_numpy()
-        g = gdf["EW"].to_numpy()
-        res = spatial_chow_test(y, Xm, g, w)
-        # 상호작용 모형과의 F 검정으로 독립 재계산
-        Xr = np.column_stack([np.ones(len(y)), Xm])
-        Xu = np.column_stack([Xr, Xr * g[:, None]])
-        ssr = lambda A: np.sum((y - A @ np.linalg.lstsq(A, y, rcond=None)[0]) ** 2)  # noqa: E731
-        F = ((ssr(Xr) - ssr(Xu)) / 3) / (ssr(Xu) / (len(y) - 6))
-        assert res["F_stat"] == pytest.approx(F)
-        assert res["df_num"] == 3 and res["df_den"] == 43
-        assert 0 <= res["residual_moran_p"] <= 1
+    def test_constant_y_rejected(self, sim_slm):
+        frame = frame_of(sim_slm).copy()
+        frame["y"] = 1.0
+        with pytest.raises(ValueError, match="constant"):
+            SpatialModel(frame, "y", ["x1", "x2"])
 
-    def test_chow_errors(self, columbus):
-        gdf, w = columbus
-        y = gdf["CRIME"].to_numpy()
-        with pytest.raises(ValueError):
-            spatial_chow_test(y, gdf["INC"].to_numpy(), np.zeros(len(y)), w)
-        with pytest.raises(ValueError):
-            spatial_chow_test(y[:-1], gdf["INC"].to_numpy(), gdf["EW"].to_numpy(), w)
-        tiny = np.r_[np.zeros(len(y) - 2), 1, 1]
-        with pytest.raises(ValueError):
-            spatial_chow_test(y, gdf[X].to_numpy(), tiny, w)
+    def test_requires_weights_for_spatial_models(self, sim_slm):
+        with pytest.raises(ValueError, match="requires a spatial weights matrix"):
+            SpatialModel(frame_of(sim_slm), "y", ["x1", "x2"], method="SEM")
+
+    def test_weight_size_mismatch(self, sim_slm):
+        small = frame_of(sim_slm).iloc[:-5]
+        with pytest.raises(ValueError, match="weights have n"):
+            SpatialModel(small, "y", ["x1", "x2"], w=sim_slm["weights"], method="SLM")
+
+    def test_collinear_design_warns(self, grid_rook):
+        rng = np.random.default_rng(5)
+        n = grid_rook.n
+        x1 = rng.normal(size=n)
+        frame = pd.DataFrame({"y": rng.normal(size=n), "x1": x1, "x1_copy": x1 * 2})
+        with pytest.warns(RuntimeWarning, match="rank deficient"):
+            SpatialModel(frame, "y", ["x1", "x1_copy"])
+
+    def test_too_few_observations(self, grid_rook):
+        frame = pd.DataFrame({"y": [1.0, 2.0, 3.0], "x1": [0.0, 1.0, 2.0]})
+        with pytest.raises(ValueError, match="at least 4"):
+            SpatialModel(frame, "y", ["x1"])
+
+
+class TestWeightAlignment:
+    def test_reorders_weights_to_frame_index(self, grid_rook, sim_slm):
+        """W의 id 순서와 df index 순서가 다르면 행이 어긋난다 — 재정렬 검증."""
+        weights = string_id_weights(grid_rook)
+        frame = frame_of(sim_slm).copy()
+        frame.index = [f"u{i}" for i in range(len(frame))][::-1]
+
+        aligned = _aligned_weights(frame, weights)
+        assert list(aligned.id_order) == list(frame.index)
+
+        reordered = SpatialModel(
+            frame, "y", ["x1", "x2"], w=weights, method="SLM"
+        ).fit()
+        straight = SpatialModel(
+            frame.iloc[::-1].reset_index(drop=True),
+            "y",
+            ["x1", "x2"],
+            w=grid_rook,
+            method="SLM",
+        ).fit()
+        assert reordered.rho == pytest.approx(straight.rho, abs=1e-6)
+
+    def test_unknown_ids_raise(self, grid_rook, sim_slm):
+        weights = string_id_weights(grid_rook)
+        frame = frame_of(sim_slm).copy()
+        frame.index = [f"z{i}" for i in range(len(frame))]
+        with pytest.raises(ValueError, match="same ids"):
+            _aligned_weights(frame, weights)
+
+
+def test_significance_stars_thresholds():
+    assert significance_stars(0.0005) == "***"
+    assert significance_stars(0.005) == "**"
+    assert significance_stars(0.03) == "*"
+    assert significance_stars(0.08) == "."
+    assert significance_stars(0.5) == ""
+    assert significance_stars(float("nan")) == ""
+
+
+def test_summary_does_not_leak_spreg_stdout(capsys, sim_slm):
+    """spreg 추정기의 모형명 print가 CLI/노트북 출력을 오염시키지 않아야 한다."""
+    result = SpatialModel(
+        frame_of(sim_slm), "y", ["x1", "x2"], w=sim_slm["weights"], method="SLM"
+    ).fit()
+    captured = capsys.readouterr()
+    assert "ML_Lag" not in captured.out
+    assert isinstance(result.summary(), str)
+
+
+# ----------------------------------------------------------------------
+# GWR (선택 의존성: mgwr)
+# ----------------------------------------------------------------------
+class TestGWR:
+    def _frame(self, grid_points):
+        side = 10
+        rng = np.random.default_rng(1)
+        n = len(grid_points)
+        x2 = rng.normal(size=n)
+        slope = np.array([col for _ in range(side) for col in range(side)], dtype=float) / 10.0
+        x1 = rng.normal(size=n)
+        y = 2.0 + slope * x1 - 1.0 * x2 + rng.normal(scale=0.3, size=n)
+        return grid_points.assign(y=y, x1=x1, x2=x2)
+
+    def test_local_coefficients_and_fit(self, grid_points):
+        pytest.importorskip("mgwr")
+        result = SpatialModel(self._frame(grid_points), "y", ["x1", "x2"], method="GWR").fit()
+        assert result.method == "GWR"
+        assert result.local is not None and result.local.shape == (len(grid_points), 3)
+        assert result.coefficients["x2"] == pytest.approx(-1.0, abs=0.15)
+        assert result.fitted_values is not None
+        assert result.residuals.shape == (len(grid_points),)
+        assert "GWR" in result.summary()
+
+    def test_spatially_varying_slope_is_detected(self, grid_points):
+        pytest.importorskip("mgwr")
+        result = SpatialModel(self._frame(grid_points), "y", ["x1", "x2"], method="GWR").fit()
+        # 참 기울기가 0→0.9로 변하므로 국지계수의 표준편차가 0보다 충분히 크다.
+        assert result.local["x1"].std() > 0.1
+
+    def test_coords_can_be_passed_for_plain_frames(self, grid_points):
+        pytest.importorskip("mgwr")
+        frame = pd.DataFrame(
+            {"y": self._frame(grid_points)["y"], "x1": self._frame(grid_points)["x1"],
+             "x2": self._frame(grid_points)["x2"]}
+        )
+        coords = np.column_stack([grid_points.geometry.x, grid_points.geometry.y])
+        result = SpatialModel(frame, "y", ["x1", "x2"], method="GWR", coords=coords).fit()
+        assert result.local.shape[0] == len(frame)
+
+    def test_requires_coordinates_when_no_geometry(self, sim_slm):
+        frame = frame_of(sim_slm)  # 일반 DataFrame — geometry 없음
+        with pytest.raises(ValueError, match="needs coordinates"):
+            SpatialModel(frame, "y", ["x1", "x2"], method="GWR").fit()

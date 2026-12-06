@@ -1,62 +1,84 @@
 """
-Urban Spatial Econometric Analysis
+Urban Spatial Econometric Analysis — 공간계량 분석 라이브러리
 
-공간계량경제학(Spatial Econometrics) 표준 모형 5종을 통합 인터페이스로 제공한다.
-
-구현 모형:
-    - OLS  : 공간 효과 무시 (베이스라인)
-    - SLM  : Spatial Lag Model (y의 공간 자기상관)
-    - SEM  : Spatial Error Model (error의 공간 자기상관)
-    - SDM  : Spatial Durbin Model (Lag + X의 공간 spillover)
-    - GWR  : Geographically Weighted Regression (국지적 회귀)
-
-이론적 배경:
-    - Anselin (1988): Spatial Econometrics - Methods and Models
-    - LeSage & Pace (2009): Introduction to Spatial Econometrics
-    - Fotheringham, Brunsdon & Charlton (2002): Geographically Weighted Regression
-
-주 의존 패키지: PySAL (libpysal, spreg, esda, mgwr, splot)
+PySAL(spreg·esda·libpysal)과 mgwr를 감싸 도시·부동산 연구의 표준 워크플로를
+제공한다: 가중행렬 → 공간 진단(Moran's I / LISA / LM) → 모형 추정
+(OLS·SLM·SEM·SDM·GWR) → 직접·간접효과 분해 → 출판용 표.
 
 사용 예:
-    >>> from uspatial import SpatialModel, build_weights
+    >>> from uspatial import SpatialModel, build_weights, select_model
     >>> w = build_weights(gdf, method="queen")
-    >>> model = SpatialModel(df=gdf, y="log_value", X=["x1", "x2"], w=w, method="SEM")
-    >>> results = model.fit()
-    >>> print(results.summary())
+    >>> selection = select_model(gdf, "log_price", ["inc", "dist_cbd"], w)
+    >>> print(selection.recommendation)          # 'SLM' | 'SEM' | 'OLS' | 'SDM'
+    >>> result = selection.fit(gdf, "log_price", ["inc", "dist_cbd"], w)
+    >>> print(result.summary())
+
+명령줄:
+    python -m uspatial examples
+    python -m uspatial estimate --data tracts.csv --y log_price --x inc,dist_cbd \\
+        --coords lon,lat --knn 6 --method SEM
 """
+
+from uspatial.data import describe_dataset, load_example
+from uspatial.diagnostics import (
+    LisaResult,
+    LMTestResult,
+    MoranResult,
+    gearys_c,
+    lm_diagnostics,
+    local_moran,
+    morans_i,
+    residual_moran,
+    spatial_chow_test,
+    variance_inflation_factor,
+)
+from uspatial.models import (
+    SelectionResult,
+    SpatialModel,
+    SpatialResults,
+    compare_models,
+    impacts_decomposition,
+    select_model,
+)
+from uspatial.reporting import (
+    coefficient_table,
+    latex_table,
+    markdown_table,
+    model_comparison_table,
+)
+from uspatial.weights import build_weights, weights_summary
 
 __version__ = "0.2.0"
 __author__ = "Dongsoo Jung"
 __email__ = "jds068888@gmail.com"
 
-from uspatial.data import describe_dataset, load_example  # noqa: E402
-from uspatial.diagnostics import (  # noqa: E402
-    lm_diagnostics,
-    local_moran,
-    morans_i,
-    spatial_chow_test,
-    variance_inflation_factor,
-)
-from uspatial.models import (  # noqa: E402
-    SpatialModel,
-    SpatialResults,
-    compare_models,
-    impacts_decomposition,
-)
-from uspatial.weights import build_weights, weights_summary  # noqa: E402
-
 __all__ = [
+    # models
     "SpatialModel",
     "SpatialResults",
-    "build_weights",
+    "SelectionResult",
+    "select_model",
     "compare_models",
-    "describe_dataset",
     "impacts_decomposition",
-    "lm_diagnostics",
-    "load_example",
-    "local_moran",
+    # diagnostics
     "morans_i",
-    "spatial_chow_test",
+    "gearys_c",
+    "local_moran",
+    "lm_diagnostics",
     "variance_inflation_factor",
+    "spatial_chow_test",
+    "residual_moran",
+    "MoranResult",
+    "LisaResult",
+    "LMTestResult",
+    # weights & data
+    "build_weights",
     "weights_summary",
+    "load_example",
+    "describe_dataset",
+    # reporting
+    "coefficient_table",
+    "markdown_table",
+    "latex_table",
+    "model_comparison_table",
 ]
