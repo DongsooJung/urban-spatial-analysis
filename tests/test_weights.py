@@ -6,21 +6,21 @@ Columbus 예제는 최초 1회 libpysal이 다운로드한다(네트워크 필�
 import sys
 from pathlib import Path
 
-import pytest
 import numpy as np
+import pytest
 
 gpd = pytest.importorskip("geopandas")
 pytest.importorskip("libpysal")
 
 sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
 
+from uspatial.data import describe_dataset, load_example
 from uspatial.weights import (
+    auto_distance_threshold,
     build_weights,
     weights_summary,
-    auto_distance_threshold,
     weights_to_matrix,
 )
-from uspatial.data import load_example, describe_dataset
 
 
 @pytest.fixture(scope="module")

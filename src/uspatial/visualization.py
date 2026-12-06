@@ -14,12 +14,11 @@ splot 기반 표준 시각화 + custom plot 확장.
 from __future__ import annotations
 
 import logging
-from typing import Optional
 
-import numpy as np
-import pandas as pd
 import geopandas as gpd
 import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
 from libpysal.weights import W
 
 logger = logging.getLogger(__name__)
@@ -52,7 +51,7 @@ def plot_choropleth(
     k: int = 5,
     cmap: str = "YlOrRd",
     ax=None,
-    title: Optional[str] = None,
+    title: str | None = None,
 ) -> plt.Axes:
     """
     단계구분도.
@@ -72,7 +71,7 @@ def plot_moran_scatter(
     values: np.ndarray,
     w: W,
     ax=None,
-    title: Optional[str] = None,
+    title: str | None = None,
 ) -> plt.Axes:
     """
     Moran 산점도.
@@ -97,7 +96,7 @@ def plot_lisa_cluster(
     gdf: gpd.GeoDataFrame,
     lisa_result,
     ax=None,
-    title: Optional[str] = None,
+    title: str | None = None,
 ) -> plt.Axes:
     """
     LISA 클러스터 맵.

@@ -16,8 +16,8 @@ from __future__ import annotations
 import logging
 from typing import Literal
 
-import pandas as pd
 import geopandas as gpd
+import pandas as pd
 
 logger = logging.getLogger(__name__)
 
